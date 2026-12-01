@@ -18,7 +18,9 @@
 //   （鍵を app に置かない）。サーバーで送る app は send: async (payload) => ({ number, url }) を渡す。
 // 送り先は 2 つ（2026-11-09）: 「GitHub の Issue」と「対話のセッション（issue_hub）」。対話は、手元で動く issue_hub の画面
 //   （hub: 既定 http://127.0.0.1:8934）にコメントを渡し、issue_hub がその app の対話のセッションに届けて返事を待つ。
-//   対話の欄は、手元で開いた画面（127.0.0.1・localhost・file://）にだけ出す（公開のサイトでは出さない）。talk: false で消す。
+//   対話の欄は、手元で開いた画面（127.0.0.1・localhost・file://・Chrome の拡張機能の画面 chrome-extension://）にだけ出す
+//   （公開のサイトでは出さない）。talk: false で消す。拡張機能は manifest の host_permissions で hub に届くようにし、
+//   issue_hub の registry にその拡張機能の ID（extension_id）を書く（2026-12-01）。
 //   repo が無い app（GitHub で管理していない）は、見た目はそのままで「GitHub の Issue」を押せなくする。
 //   onlyLocal: true なら、手元で開いたときだけ「!」を出す（GitHub Pages などで公開しているサイトの訪問者には見せない）。
 // 画面 ID: 要素に data-screen="main.list" を付ける。見えているもののうち data-screen-layer の大きいもの（同じなら DOM の深いもの）を
@@ -207,7 +209,7 @@
 
   // ---- 対話のセッションに送る（issue_hub の画面へ）----
   function localPage() {
-    return location.protocol === "file:" || ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
+    return ["file:", "chrome-extension:"].includes(location.protocol) || ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
   }
   function sendTalk(opts) {
     return async function (payload) {
