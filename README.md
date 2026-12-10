@@ -43,6 +43,8 @@ python3 chat.py
 ### Windows の場合
 
 - Python は python.org のインストーラーか Microsoft Store で入れる。起動は `py chat.py`（または `python chat.py`）か、`start.bat` をダブルクリック。
+- `start.bat` は `py -3`、無ければ `python` の順に Python を探し、どちらも無ければ入れ方を出して止まる。同じフォルダに `update.bat` があれば、起動の前に最新を取り込む。受け取ったファイルは Mac と同じく同じフォルダの `received/` に入る。
+- Windows で使えない機能は無い（色・状態の行は上のとおりコンソールしだい）。Windows の試験は GitHub の自動試験（windows-latest）で回している。
 - 色・状態の行・つなぐ欄は Windows 10 以降のコンソール（Windows Terminal を含む）で出る。ESC の列を有効にできない古いコンソールでは、色を付けずに1行ずつ聞く形になる。
 - 初めて待つとき（チャットを待つ・ファイルを受け取る）に Windows Defender ファイアウォールが許可を聞くので、**プライベート ネットワーク**で許可する。Wi-Fi の種類が「パブリック」だと外からの接続が止められるので、設定 → ネットワークとインターネット → Wi-Fi のプロパティで「プライベート」にする。
 - Mac / Linux と Windows の間でもそのまま話せる。
