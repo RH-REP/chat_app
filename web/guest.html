@@ -25,14 +25,16 @@
 <div id="chat" hidden>
   <div class="st" id="status"></div>
   <div class="log" id="log" aria-live="polite"></div>
+  <div class="ask" id="zipAsk" role="dialog" aria-live="polite" hidden></div>
   <div class="prog" id="prog" hidden><span id="progText"></span><div class="bar"><b id="progBar"></b></div></div>
   <form class="in" id="inForm" autocomplete="off">
     <input id="text" placeholder="入力">
-    <input type="file" id="file" hidden>
+    <input type="file" id="file" multiple hidden>
     <button type="button" id="fileBtn" aria-label="ファイルを送る">＋</button>
     <button class="pri" type="submit" id="sendBtn">送る</button>
   </form>
 </div>
+<script src="zip.js"></script>
 <script src="guest.js"></script>
 </body>
 </html>

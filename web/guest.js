@@ -120,10 +120,53 @@
 
   $("leaveBtn").addEventListener("click", () => { post("/api/leave"); end("チャットを抜けました"); });
   $("fileBtn").addEventListener("click", () => $("file").click());
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const sending = async () => {
+    try { return !!(await (await fetch("/api/state", { credentials: "same-origin" })).json()).sending; }
+    catch (e) { return false; }
+  };
+  let queue = Promise.resolve();
+  function sendFiles(files) {
+    for (const f of files) {
+      queue = queue.then(async () => {
+        if (ended) return;
+        while (await sending()) await sleep(400);  // 1 件ずつ送る（待つ側が受け取り終わるまで待つ）
+        await uploadOne(f);
+        await sleep(300);
+        while (await sending()) await sleep(400);
+      });
+    }
+  }
+  async function pickAndSend(pickedPromise) {
+    if (ended) return;
+    let files;
+    try {
+      files = await ChatZip.prepare($("zipAsk"), await pickedPromise, (d, t) => {
+        $("prog").hidden = false;
+        $("progText").textContent = "zip にまとめています " + Math.floor(t ? d * 100 / t : 100) + "%";
+        $("progBar").style.width = (t ? d * 100 / t : 100) + "%";
+      });
+    } catch (e) {
+      $("prog").hidden = true;
+      return addNotice("送れません: " + (e && e.message || e), "error");
+    }
+    $("prog").hidden = true;
+    if (files.length) sendFiles(files);
+  }
   $("file").addEventListener("change", () => {
-    const f = $("file").files[0];
+    const fs = [...$("file").files];
     $("file").value = "";
-    if (!f) return;
+    if (fs.length) pickAndSend(Promise.resolve(ChatZip.fromFiles(fs)));
+  });
+  // ドロップで送る（止めないと、離したときにブラウザがファイルを開いてしまう）
+  window.addEventListener("dragover", (e) => e.preventDefault());
+  window.addEventListener("drop", (e) => {
+    e.preventDefault();
+    if ($("chat").hidden) return;
+    pickAndSend(ChatZip.collect(e.dataTransfer));  // collect は await の前に中身を取り出す
+  });
+  function uploadOne(f) {
+    return new Promise((resolve) => {
     const x = new XMLHttpRequest();
     x.open("POST", "/api/upload?name=" + encodeURIComponent(f.name));
     x.setRequestHeader("Content-Type", "application/octet-stream");
@@ -140,10 +183,12 @@
         try { d = JSON.parse(x.responseText); } catch (err) { /* 空 */ }
         addNotice("送れません: " + f.name + ": " + (d.error || x.status), "error");
       }
+      resolve();
     };
-    x.onerror = () => { $("prog").hidden = true; addNotice("送れません: 待つ側に届きません", "error"); };
+    x.onerror = () => { $("prog").hidden = true; addNotice("送れません: 待つ側に届きません", "error"); resolve(); };
     x.send(f);
-  });
+    });
+  }
 
   // ---- つなぐ ----
   $("login").addEventListener("submit", async (e) => {

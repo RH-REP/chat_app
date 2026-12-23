@@ -287,7 +287,9 @@ class SendCommandTest(unittest.TestCase):
         self.sa.handle_input(f"/send {self.src / 'none.txt'}")
         self.va.wait_for("見つかりません")
         self.sa.handle_input(f"/send {self.src}")
-        self.va.wait_for("フォルダは zip")
+        self.va.wait_for("フォルダをドロップしました")
+        self.sa.handle_input("c")
+        self.va.wait_for("送るのをやめました")
         self.sa.handle_input("/nope")
         self.va.wait_for("知らないコマンドです: /nope")
 
@@ -299,6 +301,57 @@ class SendCommandTest(unittest.TestCase):
         self.assertTrue(self.dst_a.is_dir())
         self.assertFalse(self.sa.handle_input("/quit"))
         self.assertNotIn("›", self.vb.text())  # コマンドは相手に発言として送らない
+
+    def test_drop_two_files_zip(self):
+        (self.src / "a.txt").write_text("A", encoding="utf-8")
+        (self.src / "b c.txt").write_text("BC", encoding="utf-8")
+        self.sa.handle_input(f"{self.src / 'a.txt'} '{self.src / 'b c.txt'}' ")  # /send なしでドロップしただけ
+        self.va.wait_for("2 件をドロップしました")
+        self.sa.handle_input("")  # Enter でまとめる
+        self.vb.wait_for("A からファイルが届きました")
+        self.sb.handle_input("y")
+        self.vb.wait_for("中身の照合 OK")
+        zips = list(self.dst_b.glob("*.zip"))
+        self.assertEqual([z.name for z in zips], ["aほか1件.zip"])
+        import zipfile
+        with zipfile.ZipFile(str(zips[0])) as z:
+            self.assertEqual(sorted(z.namelist()), ["a.txt", "b c.txt"])
+            self.assertEqual(z.read("b c.txt"), b"BC")
+
+    def test_drop_two_files_one_by_one(self):
+        (self.src / "x.txt").write_text("X", encoding="utf-8")
+        (self.src / "y.txt").write_text("Y", encoding="utf-8")
+        self.sb.auto_accept = True
+        self.sa.handle_input(f"/send {self.src / 'x.txt'} {self.src / 'y.txt'}")
+        self.va.wait_for("2 件をドロップしました")
+        self.sa.handle_input("n")
+        self.va.wait_count("送りました", 2)
+        self.assertEqual(sorted(p.name for p in self.dst_b.iterdir()), ["x.txt", "y.txt"])
+
+    def test_drop_folder_zip_keeps_tree(self):
+        d = self.src / "写真"
+        (d / "sub").mkdir(parents=True)
+        (d / "1.jpg").write_bytes(b"1")
+        (d / "sub" / "2.jpg").write_bytes(b"2")
+        self.sb.auto_accept = True
+        self.sa.handle_input(str(d))
+        self.va.wait_for("フォルダをドロップしました: 写真/")
+        self.sa.handle_input("y")
+        self.va.wait_for("送りました  写真.zip")
+        import zipfile
+        with zipfile.ZipFile(str(self.dst_b / "写真.zip")) as z:
+            self.assertEqual(sorted(z.namelist()), ["写真/1.jpg", "写真/sub/2.jpg"])
+
+    def test_plain_words_are_not_taken_as_files(self):
+        self.assertIsNone(chat.dropped_paths("README.md"))  # 絶対の場所でない
+        self.assertIsNone(chat.dropped_paths("/no/such/file.txt"))
+        self.assertIsNone(chat.dropped_paths(f"{self.src} と比べて"))
+
+    def test_split_dropped(self):
+        self.assertEqual(chat.split_dropped('"C:\\My Docs\\a.pdf" C:\\x\\b.txt', platform="win32"),
+                         ["C:\\My Docs\\a.pdf", "C:\\x\\b.txt"])
+        self.assertEqual(chat.split_dropped("/a\\ b/c.pdf '/d e/f.txt' /g.txt ", platform="darwin"),
+                         ["/a b/c.pdf", "/d e/f.txt", "/g.txt"])
 
     def test_parse_send_path(self):
         self.assertEqual(chat.parse_send_path(" '/a b/c.pdf' "), "/a b/c.pdf")

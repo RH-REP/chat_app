@@ -47,8 +47,8 @@ from chat import (ACCEPT, BYE, DATA, DONE, FAILED, MSG, OFFER, PING, REJECT, SAV
 WEB_DIR = Path(__file__).resolve().parent / "web"
 STATIC_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                 ".css": "text/css; charset=utf-8"}
-LOCAL_FILES = ("local.js", "style.css", "theme.css", "feedback.js")   # 手元のページが読むもの
-GUEST_FILES = ("guest.js", "style.css", "theme.css")                  # 相手のページが読むもの
+LOCAL_FILES = ("local.js", "zip.js", "style.css", "theme.css", "feedback.js")   # 手元のページが読むもの
+GUEST_FILES = ("guest.js", "zip.js", "style.css", "theme.css")         # 相手のページが読むもの
 MAX_JSON = 64 * 1024
 KEEPALIVE = 2.0          # SSE の空の行を送る間隔（秒）。閉じたページに早く気づくため
 PAGE_GRACE = 15.0        # 手元のページの SSE が途切れてから終えるまで（秒）
@@ -552,7 +552,8 @@ class GuestPage:
                     me = self._guest()
                     return self._json(200, {"joined": me is not None, "host": page.host_name if me else "",
                                             "open": not page.gate.done.is_set(),
-                                            "files": len(me.files) if me else 0})
+                                            "files": len(me.files) if me else 0,
+                                            "sending": bool(me._uploading) if me else False})
                 if not path.startswith("/api/"):
                     return self._json(404, {"error": "見つかりません"})  # favicon.ico などは数えない
                 me = self._guest()

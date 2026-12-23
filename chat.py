@@ -36,9 +36,11 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from pathlib import Path
+import zipfile
+from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Callable, Dict, Iterator, List, Optional, TextIO, Tuple, TypeVar
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # 別の場所から起動しても chat_term を読む
@@ -781,7 +783,7 @@ def join_send(address: str, code: str, name: str, default_port: int = DEFAULT_PO
 
 
 HELP_LINES = [
-    ("/send ファイル", "ファイルを送る（ドラッグしてもよい）"),
+    ("/send ファイル", "ファイルを送る。ドラッグだけでもよい"),
     ("/open", "保存先を開く"),
     ("/help", "この一覧"),
     ("/quit", "終わる"),
@@ -797,6 +799,90 @@ def parse_send_path(arg: str, platform: Optional[str] = None) -> str:
     if platform != "win32":  # Windows の \ は場所の区切りなので触らない
         s = re.sub(r"\\(.)", r"\1", s)
     return s
+
+
+def split_dropped(text: str, platform: Optional[str] = None) -> List[str]:
+    """ドラッグで入った字を、ファイルの場所ごとに分ける。
+
+    Windows（エクスプローラーからターミナルへ）: 空白を含む場所だけ "…" で囲まれ、空白で区切られる。
+    Mac / Linux: 空白は \\ で逃がすか '…' で囲まれ、空白で区切られる。
+    """
+    platform = sys.platform if platform is None else platform
+    s = text.strip()
+    if platform == "win32":
+        return [a if a else b for a, b in re.findall(r'"([^"]*)"|(\S+)', s)]
+    out: List[str] = []
+    for m in re.finditer(r"'([^']*)'|\"([^\"]*)\"|((?:\\.|\S)+)", s):
+        if m.group(1) is not None:
+            out.append(m.group(1))
+        elif m.group(2) is not None:
+            out.append(m.group(2))
+        else:
+            out.append(re.sub(r"\\(.)", r"\1", m.group(3)))
+    return out
+
+
+def dropped_paths(text: str, platform: Optional[str] = None) -> Optional[List[Path]]:
+    """入力の行がドラッグで入ったファイル・フォルダの場所だけなら、その一覧を返す。違えば None。
+
+    発言をファイルと取り違えないよう、どれも絶対の場所（~ を含む）で、実際にあるときだけにする。
+    """
+    text = text.strip()
+    if not text:
+        return None
+    one = Path(parse_send_path(text, platform)).expanduser()  # 空白を含む場所が 1 つだけ（囲みなし）
+    if one.is_absolute() and one.exists():
+        return [one]
+    paths = []
+    for token in split_dropped(text, platform):
+        path = Path(token).expanduser()
+        if not (path.is_absolute() and path.exists()):
+            return None
+        paths.append(path)
+    return paths or None
+
+
+def files_in(paths: List[Path]) -> List[Path]:
+    """フォルダは中のファイルに開いて、送れるファイルだけを並べる。"""
+    out: List[Path] = []
+    for path in paths:
+        if path.is_dir():
+            out.extend(sorted(p for p in path.rglob("*") if p.is_file()))
+        elif path.is_file():
+            out.append(path)
+    return out
+
+
+def zip_name(paths: List[Path]) -> str:
+    base = paths[0].name if len(paths) == 1 else f"{paths[0].stem}ほか{len(paths) - 1}件"
+    try:
+        return safe_file_name(base + ".zip")
+    except TransferError:
+        return "まとめ.zip"
+
+
+def make_zip(paths: List[Path], folder: Path) -> Path:
+    """ファイルとフォルダを 1 つの zip にまとめる（フォルダは中の形のまま）。名前が重なれば (1) を付ける。"""
+    target = folder / zip_name(paths)
+    used = set()
+
+    def arc(name: str) -> str:
+        stem, dot, ext = name.rpartition(".") if "." in name.rsplit("/", 1)[-1] else (name, "", "")
+        cand, n = name, 1
+        while cand in used:
+            cand = f"{stem} ({n}){dot}{ext}"
+            n += 1
+        used.add(cand)
+        return cand
+
+    with zipfile.ZipFile(str(target), "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
+        for path in paths:
+            if path.is_dir():
+                for sub in sorted(p for p in path.rglob("*") if p.is_file()):
+                    z.write(str(sub), arc(str(PurePosixPath(path.name, *sub.relative_to(path).parts))))
+            elif path.is_file():
+                z.write(str(path), arc(path.name))
+    return target
 
 
 def open_folder(folder: Path) -> None:
@@ -837,6 +923,7 @@ class ChatSession:
         self._incoming: Optional[Incoming] = None   # 受け取り中
         self._incoming_progress: Optional[Progress] = None
         self._sending = False
+        self._zip_ask: Optional[List[Path]] = None  # 「zip にまとめるか」の答え待ち
         self.saved: List[Path] = []
         try:
             self.address = peer.sock.getpeername()[0]
@@ -1038,9 +1125,24 @@ class ChatSession:
             if answer in ("", "n", "no"):
                 self.answer_offer(False)
                 return True
+        if self._zip_ask is not None and self._offer is None:
+            answer = text.strip().lower()
+            if answer in ("", "y", "yes"):
+                self.answer_zip(True)
+                return True
+            if answer in ("n", "no"):
+                self.answer_zip(False)
+                return True
+            if answer in ("c", "cancel"):
+                self.answer_zip(None)
+                return True
         if text == QUIT_COMMAND:
             return False
         if not text:
+            return True
+        dropped = dropped_paths(text)  # ファイルをドラッグしただけの行は、/send と同じに送る（Mac の場所も / で始まる）
+        if dropped is not None:
+            self.send_paths(dropped)
             return True
         if text.startswith("/"):
             self._command(text)
@@ -1078,24 +1180,89 @@ class ChatSession:
             self.ui.notice("使い方: /send ファイル", "error")
             return None
         path = Path(raw).expanduser()
+        if not path.exists():
+            many = dropped_paths(arg)  # いくつかをまとめてドラッグしたとき
+            if many is not None:
+                return self.send_paths(many)
+        if path.is_dir():
+            return self.send_paths([path])
         try:
             check_send_path(path)
         except TransferError as exc:
             self.ui.notice(f"送れません: {exc}", "error")
             return None
+        return self._start_send([path], False)
+
+    def send_paths(self, paths: List[Path]) -> Optional[threading.Thread]:
+        """ドラッグした物を送る。2 件以上かフォルダなら、zip にまとめるかを先に聞く。"""
+        if not self.framed:
+            self.ui.notice("相手が古いバージョンなので使えません。ファイルはメニューの「ファイルを送る」で送ってください", "error")
+            return None
+        if len(paths) == 1 and paths[0].is_file():
+            return self._start_send(paths, False)
+        if self._sending:
+            self.ui.notice("前のファイルを送っています。終わってから送ってください", "error")
+            return None
+        self._zip_ask = paths
+        names = "、".join(p.name + ("/" if p.is_dir() else "") for p in paths[:3]) + (" …" if len(paths) > 3 else "")
+        self.ui.notice(f"{len(paths)} 件をドロップしました: {names}" if len(paths) > 1
+                       else f"フォルダをドロップしました: {names}")
+        self.ui.set_prompt("zip にまとめて送りますか  y まとめる  n 1 件ずつ送る  c やめる [Enter でまとめる]")
+        return None
+
+    def answer_zip(self, pack: Optional[bool]) -> Optional[threading.Thread]:
+        """zip の問いの答え。True まとめる、False 1 件ずつ、None やめる。"""
+        paths, self._zip_ask = self._zip_ask, None
+        self.ui.set_prompt(None)
+        if not paths:
+            return None
+        if pack is None:
+            self.ui.notice("送るのをやめました")
+            return None
+        if not pack:
+            paths = files_in(paths)
+            if not paths:
+                self.ui.notice("送れるファイルがありません", "error")
+                return None
+        return self._start_send(paths, pack)
+
+    def _start_send(self, paths: List[Path], pack: bool) -> Optional[threading.Thread]:
         with self._lock:
             if self._sending:
                 self.ui.notice("前のファイルを送っています。終わってから送ってください", "error")
                 return None
             self._sending = True
-        t = threading.Thread(target=self._send_worker, args=(path,), daemon=True)
+        t = threading.Thread(target=self._send_worker, args=(paths, pack), daemon=True)
         t.start()
         return t
 
     def _next_reply(self) -> Optional[Tuple[bytes, bytes]]:
         return self._replies.get()
 
-    def _send_worker(self, path: Path) -> None:
+    def _send_worker(self, paths: List[Path], pack: bool = False) -> None:
+        tmp: Optional[str] = None
+        try:
+            if pack:
+                self.ui.notice(f"zip にまとめています（{len(paths)} 件）")
+                tmp = tempfile.mkdtemp(prefix="chat_app_zip_")
+                try:
+                    paths = [make_zip(paths, Path(tmp))]
+                except OSError as exc:
+                    self.ui.notice(f"zip にまとめられません: {exc}", "error")
+                    return
+            for path in paths:
+                if self.closed.is_set():
+                    return
+                if not self._send_single(path):
+                    return
+        finally:
+            if tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+            with self._lock:
+                self._sending = False
+
+    def _send_single(self, path: Path) -> bool:
+        """1 件送る。つながりが切れたら False（続きを送らない）。"""
         try:
             saved_as = _send_one(
                 self.peer.send_frame, self._next_reply, path,
@@ -1109,9 +1276,8 @@ class ChatSession:
         except OSError as exc:
             if not self.closed.is_set():
                 self.ui.notice(f"送れません: {exc}", "error")
-        finally:
-            with self._lock:
-                self._sending = False
+            return False
+        return True
 
 
 def run_chat(peer, stdin: TextIO, out: TextIO, on_closed: Callable[[], None], **session_args) -> None:
@@ -1394,6 +1560,23 @@ def run_sender(args: argparse.Namespace, name: str, state: dict, interactive: bo
     ask_each = not queue_
     failures = 0
 
+    def dropped(text: str) -> List[Path]:
+        """問いに入った字を送る物にする。2 件以上かフォルダなら、zip にまとめるかを聞く。"""
+        paths = dropped_paths(text)
+        if paths is None:
+            return [Path(parse_send_path(text)).expanduser()]  # 見つからないときは送るところで知らせる
+        if len(paths) == 1 and paths[0].is_file():
+            return paths
+        answer = _ask(f"{len(paths)} 件を zip にまとめて送りますか  y まとめる  n 1 件ずつ [Enter でまとめる] > ")
+        if answer.strip().lower() in ("n", "no"):
+            return files_in(paths)
+        tmp = Path(tempfile.mkdtemp(prefix="chat_app_zip_"))
+        temps.append(tmp)
+        view.notice(f"zip にまとめています（{len(paths)} 件）")
+        return [make_zip(paths, tmp)]
+
+    temps: List[Path] = []
+
     def work() -> int:
         nonlocal failures
         while True:
@@ -1403,7 +1586,8 @@ def run_sender(args: argparse.Namespace, name: str, state: dict, interactive: bo
                 text = _ask("送るファイル [Enter で終わる] > ").strip()
                 if not text:
                     break
-                path = Path(parse_send_path(text)).expanduser()  # ドラッグで入る引用符・\ を外す
+                queue_.extend(dropped(text))  # ドラッグで入る引用符・\ を外す。いくつかまとめてでもよい
+                continue
             else:
                 break
             try:
@@ -1423,6 +1607,8 @@ def run_sender(args: argparse.Namespace, name: str, state: dict, interactive: bo
     finally:
         rfile.close()
         sock.close()
+        for tmp in temps:
+            shutil.rmtree(str(tmp), ignore_errors=True)
     return 1 if failures else 0
 
 

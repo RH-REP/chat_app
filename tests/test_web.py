@@ -163,6 +163,7 @@ class LocalGuardTest(LocalBase):
         self.assertIn("HttpOnly", cookie)
         self.assertIn("SameSite=Strict", cookie)
         self.assertEqual(request(port, "GET", "/local.js", headers={"Cookie": cookie.split(";")[0]})[0], 200)
+        self.assertEqual(request(port, "GET", "/zip.js", headers={"Cookie": cookie.split(";")[0]})[0], 200)
         self.assertEqual(request(port, "GET", "/api/state", headers=self.key_headers())[0], 200)
 
     def test_other_host_or_origin_is_refused(self):
@@ -433,6 +434,8 @@ class GuestPageTest(unittest.TestCase):
         self.assertEqual(g.post("/api/login", {"code": "0000", "name": "x"}, Origin="http://evil.example")[0], 403)
         st = json.loads(request(page_port, "GET", "/api/state")[2])
         self.assertEqual((st["joined"], st["open"]), (False, True))
+        self.assertEqual(request(page_port, "GET", "/zip.js")[0], 200)  # ドロップを zip にまとめる部品
+        self.assertIn('id="zipAsk"', body.decode("utf-8"))
         g.login("1234")  # 後片付け（待ち受けを終わらせる）
         box["thread"].join(3)
         box["peer"].close()

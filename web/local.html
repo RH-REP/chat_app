@@ -47,6 +47,7 @@
   <main class="main">
     <div class="st" id="status" data-screen="local.status">つないでいません</div>
     <div class="log" id="log" data-screen="local.log" aria-live="polite"></div>
+    <div class="ask" id="zipAsk" data-screen="local.zipAsk" role="dialog" aria-live="polite" hidden></div>
     <div class="ask" id="ask" data-screen="local.ask" data-screen-layer="4" hidden>
       <span id="askText"></span>
       <span class="row"><button class="pri" type="button" id="askYes">受け取る</button><button type="button" id="askNo">断る</button></span>
@@ -62,6 +63,7 @@
 </div>
 <div class="drop" id="drop" hidden>ここにドロップすると相手に送ります</div>
 <script src="feedback.js"></script>
+<script src="zip.js"></script>
 <script src="local.js"></script>
 </body>
 </html>

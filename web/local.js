@@ -213,7 +213,21 @@
     }
   }
   $("fileBtn").addEventListener("click", () => $("file").click());
-  $("file").addEventListener("change", () => { sendFiles([...$("file").files]); $("file").value = ""; });
+  // 2 件以上・フォルダなら、zip にまとめるかをページの中で聞いてから送る
+  async function pickAndSend(pickedPromise) {
+    if (phase !== "chat") return addNotice("つながってから送ってください", "error");
+    let files;
+    try {
+      files = await ChatZip.prepare($("zipAsk"), await pickedPromise,
+        (d, t) => setProgress("zip にまとめています", t ? d * 100 / t : 100, false));
+    } catch (e) {
+      $("prog").hidden = true;
+      return addNotice("送れません: " + (e && e.message || e), "error");
+    }
+    $("prog").hidden = true;
+    if (files.length) sendFiles(files);
+  }
+  $("file").addEventListener("change", () => { const fs = [...$("file").files]; $("file").value = ""; pickAndSend(Promise.resolve(ChatZip.fromFiles(fs))); });
   // ページ全体で dragover を止める（止めないと、離したときにブラウザがファイルを開いてしまう）
   let depth = 0;
   window.addEventListener("dragenter", (e) => {
@@ -229,8 +243,8 @@
     depth = 0;
     log.classList.remove("drag");
     $("drop").hidden = true;
-    const files = [...(e.dataTransfer && e.dataTransfer.files || [])];
-    if (files.length) sendFiles(files);
+    if (phase !== "chat") return addNotice("つながってから送ってください", "error");
+    pickAndSend(ChatZip.collect(e.dataTransfer));  // collect は await の前に中身を取り出す
   });
 
   // ---- 始める ----
