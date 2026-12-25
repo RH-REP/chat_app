@@ -305,7 +305,7 @@ class SendCommandTest(unittest.TestCase):
     def test_drop_two_files_zip(self):
         (self.src / "a.txt").write_text("A", encoding="utf-8")
         (self.src / "b c.txt").write_text("BC", encoding="utf-8")
-        self.sa.handle_input(f"{self.src / 'a.txt'} '{self.src / 'b c.txt'}' ")  # /send なしでドロップしただけ
+        self.sa.handle_input(f"{self.src / 'a.txt'} \"{self.src / 'b c.txt'}\" ")  # /send なしでドロップしただけ
         self.va.wait_for("2 件をドロップしました")
         self.sa.handle_input("")  # Enter でまとめる
         self.vb.wait_for("A からファイルが届きました")
