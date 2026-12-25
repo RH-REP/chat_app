@@ -561,10 +561,14 @@ class Progress:
 
 def check_send_path(path: Path) -> int:
     """送れるファイルか確かめて大きさを返す。"""
-    if not path.is_file():
-        raise TransferError(f"ファイルではありません。フォルダは zip にして送ってください: {path}" if path.is_dir()
-                            else f"見つかりません: {path}")
-    return path.stat().st_size
+    try:
+        if path.is_file():
+            return path.stat().st_size
+        is_dir = path.is_dir()
+    except OSError as exc:  # 名前が長すぎる、中を見る許可が無い など
+        raise TransferError(f"開けません: {path}") from exc
+    raise TransferError(f"ファイルではありません。フォルダは zip にして送ってください: {path}" if is_dir
+                        else f"見つかりません: {path}")
 
 
 def _send_one(send: Callable[[bytes, bytes], None], reply: Callable[[], Optional[Tuple[bytes, bytes]]],
@@ -782,6 +786,9 @@ def join_send(address: str, code: str, name: str, default_port: int = DEFAULT_PO
 # ---------------------------------------------------------------- チャットの進行（表示と切り離した核）
 
 
+# コマンドの形（「/」と英字だけの短い語）。「/etc/hosts を見て」や「/」で始まる長い字は、発言として送る
+COMMAND_SHAPE = re.compile(r"/[A-Za-z]{0,20}(?: |$)")
+
 HELP_LINES = [
     ("/send ファイル", "ファイルを送る。ドラッグだけでもよい"),
     ("/open", "保存先を開く"),
@@ -799,6 +806,22 @@ def parse_send_path(arg: str, platform: Optional[str] = None) -> str:
     if platform != "win32":  # Windows の \ は場所の区切りなので触らない
         s = re.sub(r"\\(.)", r"\1", s)
     return s
+
+
+def user_path(raw: str) -> Path:
+    """打った字を場所にする。~ を開けないとき（~foo という利用者がいない など）は、字のままにする。"""
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError:
+        return Path(raw)
+
+
+def path_exists(path: Path) -> bool:
+    """あるか。長すぎる字など、場所として扱えないものは「無い」とする（exists() は OSError を出すことがある）。"""
+    try:
+        return path.exists()
+    except OSError:
+        return False
 
 
 def split_dropped(text: str, platform: Optional[str] = None) -> List[str]:
@@ -830,13 +853,13 @@ def dropped_paths(text: str, platform: Optional[str] = None) -> Optional[List[Pa
     text = text.strip()
     if not text:
         return None
-    one = Path(parse_send_path(text, platform)).expanduser()  # 空白を含む場所が 1 つだけ（囲みなし）
-    if one.is_absolute() and one.exists():
+    one = user_path(parse_send_path(text, platform))  # 空白を含む場所が 1 つだけ（囲みなし）
+    if one.is_absolute() and path_exists(one):
         return [one]
     paths = []
     for token in split_dropped(text, platform):
-        path = Path(token).expanduser()
-        if not (path.is_absolute() and path.exists()):
+        path = user_path(token)
+        if not (path.is_absolute() and path_exists(path)):
             return None
         paths.append(path)
     return paths or None
@@ -1144,7 +1167,7 @@ class ChatSession:
         if dropped is not None:
             self.send_paths(dropped)
             return True
-        if text.startswith("/"):
+        if COMMAND_SHAPE.match(text):
             self._command(text)
             return True
         try:
@@ -1179,12 +1202,12 @@ class ChatSession:
         if not raw:
             self.ui.notice("使い方: /send ファイル", "error")
             return None
-        path = Path(raw).expanduser()
-        if not path.exists():
+        path = user_path(raw)
+        if not path_exists(path):
             many = dropped_paths(arg)  # いくつかをまとめてドラッグしたとき
             if many is not None:
                 return self.send_paths(many)
-        if path.is_dir():
+        elif path.is_dir():
             return self.send_paths([path])
         try:
             check_send_path(path)
@@ -1564,7 +1587,7 @@ def run_sender(args: argparse.Namespace, name: str, state: dict, interactive: bo
         """問いに入った字を送る物にする。2 件以上かフォルダなら、zip にまとめるかを聞く。"""
         paths = dropped_paths(text)
         if paths is None:
-            return [Path(parse_send_path(text)).expanduser()]  # 見つからないときは送るところで知らせる
+            return [user_path(parse_send_path(text))]  # 見つからないときは送るところで知らせる
         if len(paths) == 1 and paths[0].is_file():
             return paths
         answer = _ask(f"{len(paths)} 件を zip にまとめて送りますか  y まとめる  n 1 件ずつ [Enter でまとめる] > ")

@@ -347,6 +347,28 @@ class SendCommandTest(unittest.TestCase):
         self.assertIsNone(chat.dropped_paths("/no/such/file.txt"))
         self.assertIsNone(chat.dropped_paths(f"{self.src} と比べて"))
 
+    def test_slash_or_tilde_words_do_not_crash(self):
+        """場所として扱えない字（長すぎる・知らない利用者の ~）は、ファイルでなく発言として届く。"""
+        for text in ("/" + "あ" * 300, "/" + "a" * 4000, "~foo こんにちは", "~foo", "~" + "い" * 300,
+                     "/etc/no-such-file を見て"):
+            with self.subTest(text=text[:20]):
+                self.assertIsNone(chat.dropped_paths(text))
+                self.assertTrue(self.sa.handle_input(text))
+                self.vb.wait_for(f"A    › {text}")
+        self.assertTrue(self.sa.handle_input("/nope"))  # コマンドの形なら、打ち間違いとして知らせる
+        self.va.wait_for("知らないコマンドです: /nope")
+
+    def test_send_with_unusable_path_is_refused(self):
+        for arg in ("/" + "あ" * 300, "~foo", "~foo こんにちは", "~" + "い" * 300):
+            with self.subTest(arg=arg[:20]):
+                before = self.va.text().count("送れません")
+                self.assertTrue(self.sa.handle_input(f"/send {arg}"))
+                self.va.wait_count("送れません", before + 1)
+        with self.assertRaises(chat.TransferError):
+            chat.check_send_path(Path("/" + "あ" * 300))
+        self.sa.handle_input("まだ話せる")
+        self.vb.wait_for("まだ話せる")
+
     def test_split_dropped(self):
         self.assertEqual(chat.split_dropped('"C:\\My Docs\\a.pdf" C:\\x\\b.txt', platform="win32"),
                          ["C:\\My Docs\\a.pdf", "C:\\x\\b.txt"])
