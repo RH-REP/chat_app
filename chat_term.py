@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import codecs
+import itertools
 import json
 import math
 import os
@@ -315,17 +316,18 @@ class LineEditor:
     def view(self, width: int) -> Tuple[str, int]:
         """幅 width に収まる見える部分と、その中のカーソルの桁。長ければ横に送る。"""
         width = max(width, 2)
-        start = 0
-        while text_width("".join(self.chars[start:self.pos])) > width - 1:
-            start += 1
+        start, col = self.pos, 0  # カーソルから前へ数える（頭から数え直すと、長い字を貼ったときに止まって見える）
+        while start > 0 and col + char_width(self.chars[start - 1]) <= width - 1:
+            start -= 1
+            col += char_width(self.chars[start])
         visible, used = [], 0
-        for c in self.chars[start:]:
+        for c in itertools.islice(self.chars, start, None):
             w = char_width(c)
             if used + w > width:
                 break
             visible.append(c)
             used += w
-        return "".join(visible), text_width("".join(self.chars[start:self.pos]))
+        return "".join(visible), col
 
 
 _CSI_FINAL = {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end", "Z": "shift_tab"}

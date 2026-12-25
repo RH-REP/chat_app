@@ -108,33 +108,54 @@
     $("text").focus();
   }
 
+  // ---- 長い発言 ----
+  const MAX_BYTES = 65536;   // 1 件で届く大きさ（UTF-8）。chat.py の MAX_MESSAGE_BYTES と同じ
+  const isLong = (text) => new TextEncoder().encode(text).length > MAX_BYTES;
+  function asFile(text) {
+    const d = new Date();
+    const hms = [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, "0")).join("");
+    return new File([text], "長い発言_" + hms + ".txt", { type: "text/plain" });
+  }
+  // 送れなかった字を入力の行に戻す（その間に打った字があれば、後ろに残す）
+  function giveBack(text) { const t = $("text"); t.value = text + t.value; }
+  function sendLong(text) {
+    const f = asFile(text);
+    addNotice("長いのでテキストファイルにして送ります: " + f.name);
+    sendFiles([f], () => giveBack(text));
+  }
+
   $("inForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const t = $("text");
     const text = t.value;
     if (!text.trim() || ended) return;
     t.value = "";
+    if (isLong(text)) return sendLong(text);
     const r = await post("/api/send", { text });
-    if (!r.ok) { addNotice("送れません: " + (r.data.error || r.status), "error"); t.value = text; }
+    if (!r.ok) { addNotice("送れません: " + (r.data.error || r.status), "error"); giveBack(text); }
   });
 
   $("leaveBtn").addEventListener("click", () => { post("/api/leave"); end("チャットを抜けました"); });
   $("fileBtn").addEventListener("click", () => $("file").click());
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const sending = async () => {
-    try { return !!(await (await fetch("/api/state", { credentials: "same-origin" })).json()).sending; }
-    catch (e) { return false; }
+  const state = async () => {
+    try { return await (await fetch("/api/state", { credentials: "same-origin" })).json(); }
+    catch (e) { return {}; }
   };
   let queue = Promise.resolve();
-  function sendFiles(files) {
+  // 1 件送り、待つ側が保存したら true
+  async function sendOne(f) {
+    if (ended) return false;
+    while ((await state()).sending) await sleep(400);  // 1 件ずつ送る（待つ側が受け取り終わるまで待つ）
+    if (!await uploadOne(f)) return false;
+    await sleep(300);
+    let st;
+    while ((st = await state()).sending) await sleep(400);
+    return !!st.sent_ok;
+  }
+  function sendFiles(files, onFail) {
     for (const f of files) {
-      queue = queue.then(async () => {
-        if (ended) return;
-        while (await sending()) await sleep(400);  // 1 件ずつ送る（待つ側が受け取り終わるまで待つ）
-        await uploadOne(f);
-        await sleep(300);
-        while (await sending()) await sleep(400);
-      });
+      queue = queue.then(() => sendOne(f)).then((ok) => { if (!ok && onFail) onFail(); });
     }
   }
   async function pickAndSend(pickedPromise) {
@@ -183,9 +204,9 @@
         try { d = JSON.parse(x.responseText); } catch (err) { /* 空 */ }
         addNotice("送れません: " + f.name + ": " + (d.error || x.status), "error");
       }
-      resolve();
+      resolve(x.status < 300);
     };
-    x.onerror = () => { $("prog").hidden = true; addNotice("送れません: 待つ側に届きません", "error"); resolve(); };
+    x.onerror = () => { $("prog").hidden = true; addNotice("送れません: 待つ側に届きません", "error"); resolve(false); };
     x.send(f);
     });
   }

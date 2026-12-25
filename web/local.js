@@ -167,15 +167,38 @@
   $("askNo").addEventListener("click", () => api("/api/answer", { accept: false }));
   $("autoAccept").addEventListener("change", (e) => api("/api/auto", { on: e.target.checked }));
 
+  // ---- 長い発言 ----
+  const MAX_BYTES = 65536;   // 1 件で届く大きさ（UTF-8）。chat.py の MAX_MESSAGE_BYTES と同じ
+  const MAX_SPLIT = 100000;  // 古いバージョンの相手へ 1 回に送れる字数。chat.py の MAX_SPLIT_LENGTH と同じ
+  const COMMAND = /^\/[A-Za-z]{0,20}( |$)/;  // chat.py の COMMAND_SHAPE と同じ
+  const isLong = (text) => new TextEncoder().encode(text).length > MAX_BYTES;
+  function asFile(text) {
+    const d = new Date();
+    const hms = [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, "0")).join("");
+    return new File([text], "長い発言_" + hms + ".txt", { type: "text/plain" });
+  }
+  // 送れなかった字を入力の行に戻す（その間に打った字があれば、後ろに残す）
+  function giveBack(text) { const t = $("text"); t.value = text + t.value; }
+  function sendLong(text) {
+    const f = asFile(text);
+    addNotice("長いのでテキストファイルにして送ります: " + f.name);
+    sendFiles([f], () => giveBack(text));
+  }
+
   // ---- 入力の行 ----
   $("inForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const t = $("text");
     const text = t.value;
     if (!text.trim()) return;
+    const count = framed ? 0 : [...text].length;
+    if (count > MAX_SPLIT) return addNotice("送れません: 長すぎます（" + count + " 文字。上限 " + MAX_SPLIT + "）", "error");
     t.value = "";
+    if (framed && isLong(text) && !COMMAND.test(text)) return sendLong(text);
     const r = await api("/api/send", { text });
-    if (!r.ok) { addNotice("送れません: " + (r.data.error || r.status), "error"); t.value = text; }
+    if (r.ok) return;
+    if (!r.data.noticed) addNotice("送れません: " + (r.data.error || r.status), "error");  // chat.py が知らせを出していれば重ねない
+    giveBack(text);
   });
 
   // ---- ファイル（選ぶ・ドラッグ） ----
@@ -198,18 +221,22 @@
   }
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let queue = Promise.resolve();
-  function sendFiles(files) {
+  // 1 件送り、相手が保存したら true
+  async function sendOne(f) {
+    if (phase !== "chat") return false;
+    while ((await getState()).sending) await sleep(400);  // 1 件ずつ送る
+    const r = await uploadOne(f);
+    if (!r.ok) { $("prog").hidden = true; addNotice("送れません: " + f.name + ": " + (r.data.error || ""), "error"); return false; }
+    await sleep(300);
+    let st;
+    while ((st = await getState()).sending) await sleep(400);
+    return st.sent_ok;
+  }
+  function sendFiles(files, onFail) {
     if (phase !== "chat") return addNotice("つながってから送ってください", "error");
     if (!framed) return addNotice("相手が古いバージョンなので送れません。相手に chat_app を新しくしてもらってください", "error");
     for (const f of files) {
-      queue = queue.then(async () => {
-        if (phase !== "chat") return;
-        while ((await getState()).sending) await sleep(400);  // 1 件ずつ送る
-        const r = await uploadOne(f);
-        if (!r.ok) { $("prog").hidden = true; addNotice("送れません: " + f.name + ": " + (r.data.error || ""), "error"); return; }
-        await sleep(300);
-        while ((await getState()).sending) await sleep(400);
-      });
+      queue = queue.then(() => sendOne(f)).catch(() => false).then((ok) => { if (!ok && onFail) onFail(); });
     }
   }
   $("fileBtn").addEventListener("click", () => $("file").click());
@@ -271,7 +298,7 @@
   // ---- 改善のコメント（右上の !）。発言・名前・IP は入れない ----
   if (window.AppFeedback) {
     AppFeedback.install({
-      app: "chat_app", version: "2026-11-27b", repo: "RH-REP/chat_app",
+      app: "chat_app", version: "2026-12-25a", repo: "RH-REP/chat_app",
       screenshot: "off", isPublic: true, log: false,
       getContext: () => ({ summary: "ブラウザの版・" + phase + (phase === "chat" ? (framed ? "・相手は新しいバージョン" : "・相手は古いバージョン") : "") }),
     });

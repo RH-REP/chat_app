@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import argparse
+import enum
 import getpass
 import hashlib
 import json
@@ -54,7 +55,9 @@ from chat_term import human_size  # noqa: E402,F401  （昔からの呼び名を
 T = TypeVar("T")
 
 DEFAULT_PORT = 5050          # 5000 は macOS の AirPlay 受信が使うので避ける
-MAX_MESSAGE_LENGTH = 4096
+MAX_MESSAGE_LENGTH = 4096    # 古いバージョンの相手が 1 件で受けられる字数。超えた行が届くと相手は切る
+MAX_MESSAGE_BYTES = 64 * 1024  # 新しいバージョンの相手へ 1 件で送る大きさ（UTF-8）。超えたらファイルにする
+MAX_SPLIT_LENGTH = 100_000   # 古いバージョンの相手へ、1 回に分けて送る字数の上限
 MAX_NAME_LENGTH = 30
 CONNECT_TIMEOUT = 3.0        # 打ち間違えた IP で長く待たない
 HELLO_TIMEOUT = 10.0         # つないだまま名乗らない相手で待ち受けを塞がない
@@ -122,12 +125,37 @@ def check_name(name: str) -> str:
     return name
 
 
-def _check_text(text: str) -> bytes:
+def _check_newline(text: str) -> None:
     if "\n" in text or "\r" in text:
         raise ChatError("1件に改行は入れられません")
-    if len(text) > MAX_MESSAGE_LENGTH:
-        raise ChatError(f"長すぎます（{len(text)} 文字。上限 {MAX_MESSAGE_LENGTH}）")
-    return text.encode("utf-8")
+
+
+def _check_text(text: str) -> bytes:
+    """新しいバージョンの相手へ 1 件で送る中身にする。"""
+    _check_newline(text)
+    data = text.encode("utf-8")
+    if len(data) > MAX_MESSAGE_BYTES:
+        raise ChatError(f"長すぎます（{len(data)} バイト。上限 {MAX_MESSAGE_BYTES}）")
+    return data
+
+
+def split_text(text: str, limit: int = MAX_MESSAGE_LENGTH) -> List[str]:
+    """limit 文字以下に分ける。つなげると元の字と同じ。
+
+    終わりの 4 分の 1 に文の切れ目（。！？ か空白）があればその後ろで、無ければ長さで切る。
+    """
+    parts = []
+    start = 0
+    while len(text) - start > limit:
+        end = start + limit
+        for i in range(end, end - limit // 4, -1):
+            if text[i - 1] in "。！？" or text[i - 1].isspace():
+                end = i
+                break
+        parts.append(text[start:end])
+        start = end
+    parts.append(text[start:])
+    return parts
 
 
 class Peer:
@@ -143,9 +171,13 @@ class Peer:
         self.closed_by_me = False
 
     def send(self, text: str) -> None:
-        data = _check_text(text)
+        """1 行で受けられる長さを超えたら、分けて続けて送る。"""
+        _check_newline(text)
+        if len(text) > MAX_SPLIT_LENGTH:
+            raise ChatError(f"長すぎます（{len(text)} 文字。上限 {MAX_SPLIT_LENGTH}）")
+        data = "".join(part + "\n" for part in split_text(text)).encode("utf-8")
         with self._lock:
-            self.sock.sendall(data + b"\n")
+            self.sock.sendall(data)
 
     def lines(self) -> Iterator[str]:
         """相手の行を順に返す。相手が切断したら終わる。上限を超えた行が来たら切る。"""
@@ -908,6 +940,22 @@ def make_zip(paths: List[Path], folder: Path) -> Path:
     return target
 
 
+def long_text_file(text: str, folder: Path) -> Path:
+    """長い発言をテキストファイル（UTF-8）にする。"""
+    path = folder / f"長い発言_{time.strftime('%H%M%S')}.txt"  # strftime に日本語を渡すと、環境によって落ちる
+    path.write_bytes(text.encode("utf-8"))
+    return path
+
+
+class Entered(enum.Enum):
+    """入力の 1 行がどうなったか（ChatSession.enter の答え）。"""
+
+    DONE = "done"      # 送った・コマンドを行った・送り始めた
+    UNSENT = "unsent"  # 送れなかった（理由の知らせは出してある）
+    LOST = "lost"      # 送ろうとしたら、つながりが切れていた
+    QUIT = "quit"      # /quit
+
+
 def open_folder(folder: Path) -> None:
     """フォルダを Finder / エクスプローラー / ファイルマネージャーで開く。開けなくても止めない。"""
     try:
@@ -925,7 +973,7 @@ class ChatSession:
     """つながった相手1人とのチャット。受信・合図・ファイルの受け渡しを受け持ち、表示は ui に任せる。
 
     ui は chat_term.PlainView と同じ形（message・notice・lines・progress・status・set_prompt）。
-    入力は handle_input(行) で渡す（False が返ったら終わり）。
+    入力は handle_input(行) で渡す（False が返ったら終わり）。送れたかまで知りたいときは enter(行)。
     """
 
     def __init__(self, peer, ui, save_dir: Path = DEFAULT_SAVE_DIR, max_size: int = DEFAULT_MAX_FILE_SIZE,
@@ -946,6 +994,8 @@ class ChatSession:
         self._incoming: Optional[Incoming] = None   # 受け取り中
         self._incoming_progress: Optional[Progress] = None
         self._sending = False
+        self._worker: Optional[threading.Thread] = None
+        self.sent_ok = False                        # 最後に送ったファイルを、相手が全部保存したか
         self._zip_ask: Optional[List[Path]] = None  # 「zip にまとめるか」の答え待ち
         self.saved: List[Path] = []
         try:
@@ -1006,6 +1056,7 @@ class ChatSession:
         self.ui.notice(reason or f"{self.peer.name} との接続が切れました", kind)
         self.ui.status(self.status_info())
         if self.on_closed:
+            self.wait_sender()
             self.on_closed()
 
     # 受信
@@ -1139,48 +1190,54 @@ class ChatSession:
     # 入力
     def handle_input(self, line: str) -> bool:
         """入力の 1 行を受ける。False を返したら終わる。"""
+        return self.enter(line) not in (Entered.QUIT, Entered.LOST)
+
+    def enter(self, line: str) -> Entered:
+        """入力の 1 行を受けて、どうなったかを返す。"""
         text = line.rstrip("\r\n")
         if self._offer is not None:
             answer = text.strip().lower()
             if answer in ("y", "yes"):
                 self.answer_offer(True)
-                return True
+                return Entered.DONE
             if answer in ("", "n", "no"):
                 self.answer_offer(False)
-                return True
+                return Entered.DONE
         if self._zip_ask is not None and self._offer is None:
             answer = text.strip().lower()
             if answer in ("", "y", "yes"):
                 self.answer_zip(True)
-                return True
+                return Entered.DONE
             if answer in ("n", "no"):
                 self.answer_zip(False)
-                return True
+                return Entered.DONE
             if answer in ("c", "cancel"):
                 self.answer_zip(None)
-                return True
+                return Entered.DONE
         if text == QUIT_COMMAND:
-            return False
+            return Entered.QUIT
         if not text:
-            return True
+            return Entered.DONE
         dropped = dropped_paths(text)  # ファイルをドラッグしただけの行は、/send と同じに送る（Mac の場所も / で始まる）
         if dropped is not None:
             self.send_paths(dropped)
-            return True
+            return Entered.DONE
         if COMMAND_SHAPE.match(text):
-            self._command(text)
-            return True
+            return Entered.DONE if self._command(text) else Entered.UNSENT
+        if self.framed and len(text.encode("utf-8")) > MAX_MESSAGE_BYTES:
+            return Entered.DONE if self._start_send([], long_text=text) else Entered.UNSENT
         try:
             self.peer.send(text)
         except ChatError as exc:
             self.ui.notice(f"送れません: {exc}", "error")
-            return True
+            return Entered.UNSENT
         except OSError:
-            return False
+            return Entered.LOST
         self.ui.message(True, MY_LABEL, text)
-        return True
+        return Entered.DONE
 
-    def _command(self, text: str) -> None:
+    def _command(self, text: str) -> bool:
+        """コマンドを行う。知らないコマンドなら知らせて False。"""
         cmd, _, arg = text.partition(" ")
         if cmd == "/help":
             self.ui.lines(["  " + r for r in chat_term.label_rows(HELP_LINES, gap=3)])
@@ -1192,6 +1249,8 @@ class ChatSession:
             self.send_path(arg)
         else:
             self.ui.notice(f"知らないコマンドです: {cmd}  /help で一覧", "error")
+            return False
+        return True
 
     def send_path(self, arg: str) -> Optional[threading.Thread]:
         """/send の中身。送る処理は別のスレッドで動かし、そのスレッドを返す。"""
@@ -1249,22 +1308,36 @@ class ChatSession:
                 return None
         return self._start_send(paths, pack)
 
-    def _start_send(self, paths: List[Path], pack: bool) -> Optional[threading.Thread]:
+    def _start_send(self, paths: List[Path], pack: bool = False, long_text: str = "") -> Optional[threading.Thread]:
         with self._lock:
             if self._sending:
                 self.ui.notice("前のファイルを送っています。終わってから送ってください", "error")
                 return None
-            self._sending = True
-        t = threading.Thread(target=self._send_worker, args=(paths, pack), daemon=True)
+            self._sending, self.sent_ok = True, False
+        t = threading.Thread(target=self._send_worker, args=(paths, pack, long_text), daemon=True)
+        self._worker = t
         t.start()
         return t
+
+    def wait_sender(self, timeout: float = 1.0) -> None:
+        """送る処理が、一時ファイルを消して終わるのを少し待つ（つながりが終わった後、プログラムを終える前に呼ぶ）。"""
+        if self._worker is not None:
+            self._worker.join(timeout)
 
     def _next_reply(self) -> Optional[Tuple[bytes, bytes]]:
         return self._replies.get()
 
-    def _send_worker(self, paths: List[Path], pack: bool = False) -> None:
+    def _send_worker(self, paths: List[Path], pack: bool = False, long_text: str = "") -> None:
         tmp: Optional[str] = None
         try:
+            if long_text:
+                try:
+                    tmp = tempfile.mkdtemp(prefix="chat_app_long_")
+                    paths = [long_text_file(long_text, Path(tmp))]
+                except OSError as exc:
+                    self.ui.notice(f"テキストファイルにできません: {exc}", "error")
+                    return
+                self.ui.notice(f"長いのでテキストファイルにして送ります: {paths[0].name}")
             if pack:
                 self.ui.notice(f"zip にまとめています（{len(paths)} 件）")
                 tmp = tempfile.mkdtemp(prefix="chat_app_zip_")
@@ -1273,8 +1346,10 @@ class ChatSession:
                 except OSError as exc:
                     self.ui.notice(f"zip にまとめられません: {exc}", "error")
                     return
+            self.sent_ok = True  # 1 件でも送れなければ False に戻す
             for path in paths:
                 if self.closed.is_set():
+                    self.sent_ok = False
                     return
                 if not self._send_single(path):
                     return
@@ -1295,15 +1370,17 @@ class ChatSession:
                                             unicode=self._unicode))
             self.ui.notice(f"送りました  {path.name} → 相手の {saved_as}", "ok")
         except TransferError as exc:
+            self.sent_ok = False
             self.ui.notice(f"送れません: {exc}", "error")
         except OSError as exc:
+            self.sent_ok = False
             if not self.closed.is_set():
                 self.ui.notice(f"送れません: {exc}", "error")
             return False
         return True
 
 
-def run_chat(peer, stdin: TextIO, out: TextIO, on_closed: Callable[[], None], **session_args) -> None:
+def run_chat(peer, stdin: TextIO, out: TextIO, on_closed: Callable[[], None], **session_args) -> ChatSession:
     """受信をスレッドで表示しながら、stdin の行を送る（端末でないときの形）。"""
     session = ChatSession(peer, chat_term.PlainView(out), on_closed=on_closed, **session_args)
     session.start()
@@ -1311,6 +1388,7 @@ def run_chat(peer, stdin: TextIO, out: TextIO, on_closed: Callable[[], None], **
         if not session.handle_input(raw):
             break
     session.quit()
+    return session
 
 
 # ---------------------------------------------------------------- Ctrl+C と接続の後始末
@@ -1643,8 +1721,9 @@ def run_chat_terminal(peer, args: argparse.Namespace, interactive: bool) -> int:
         def closed() -> None:  # 相手が切れたら、入力待ちの主スレッドごと終わらせる
             sys.stdout.flush()
             os._exit(0)
-        run_chat(peer, sys.stdin, sys.stdout, on_closed=closed, **common)
+        session = run_chat(peer, sys.stdin, sys.stdout, on_closed=closed, **common)
         peer.close()
+        session.wait_sender()
         return 0
     view = chat_term.TerminalView(sys.stdout)
     session = ChatSession(peer, view, **common)
@@ -1658,6 +1737,7 @@ def run_chat_terminal(peer, args: argparse.Namespace, interactive: bool) -> int:
     finally:
         session.quit()
         peer.close()
+        session.wait_sender()
     return 0
 
 

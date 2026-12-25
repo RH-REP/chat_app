@@ -50,6 +50,8 @@ STATIC_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; ch
 LOCAL_FILES = ("local.js", "zip.js", "style.css", "theme.css", "feedback.js")   # 手元のページが読むもの
 GUEST_FILES = ("guest.js", "zip.js", "style.css", "theme.css")         # 相手のページが読むもの
 MAX_JSON = 64 * 1024
+# 発言だけは、1 回に送れる長さが JSON の \uXXXX で膨らんでも通す（1 字で最大 12 バイト）
+MAX_SEND_JSON = 12 * max(chat.MAX_MESSAGE_BYTES, chat.MAX_SPLIT_LENGTH) + 1024
 KEEPALIVE = 2.0          # SSE の空の行を送る間隔（秒）。閉じたページに早く気づくため
 PAGE_GRACE = 15.0        # 手元のページの SSE が途切れてから終えるまで（秒）
 FIRST_GRACE = 60.0       # 起動してから最初にページがつながるまで待つ（秒）
@@ -161,11 +163,11 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(200, body, STATIC_TYPES.get(path.suffix, "application/octet-stream"),
                    (("Content-Security-Policy", self.csp),))
 
-    def _read_json(self) -> dict:
+    def _read_json(self, limit: int = MAX_JSON) -> dict:
         if not (self.headers.get("Content-Type") or "").startswith("application/json"):
             raise ValueError("JSON で送ってください")
         n = int(self.headers.get("Content-Length") or 0)
-        if not 0 <= n <= MAX_JSON:
+        if not 0 <= n <= limit:
             raise ValueError("大きすぎます")
         data = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
         if not isinstance(data, dict):
@@ -315,6 +317,7 @@ class PagePeer:
         self.files: Dict[str, Tuple[Path, str]] = {}
         self._incoming: Optional[chat.Incoming] = None
         self._uploading = False
+        self._sent_ok = False                  # 最後にページから送ったファイルを、待つ側が保存したか
         self._lock = threading.Lock()
         self._closed = False
         self._ended = False
@@ -427,9 +430,10 @@ class PagePeer:
         data = chat._check_text(text)
         if not text.strip():
             return
-        if _put(self.inbox, (MSG, data), self.stopped):
-            self.events.publish({"type": "message", "mine": True, "name": self.name, "text": text,
-                                 "time": time.time()})
+        if not _put(self.inbox, (MSG, data), self.stopped):
+            raise ChatError("チャットは終わりました")
+        self.events.publish({"type": "message", "mine": True, "name": self.name, "text": text,
+                             "time": time.time()})
 
     def page_ping(self) -> None:
         try:
@@ -446,7 +450,7 @@ class PagePeer:
         with self._lock:
             if self._uploading:
                 return 409, "前のファイルを送っています。終わってから送ってください"
-            self._uploading = True
+            self._uploading, self._sent_ok = True, False
         try:
             name = chat.safe_file_name(name)
             path, size, digest = handler._receive_body(self.tmp / secrets.token_hex(6), name, self.max_size)
@@ -491,6 +495,7 @@ class PagePeer:
             if reply is None:
                 return
             if reply[0] == SAVED:
+                self._sent_ok = True
                 notice(f"送りました  {name}", "ok")
             else:
                 notice(f"送れません: {self.host_name} が保存できませんでした: {reply[1].decode('utf-8', 'replace')}",
@@ -553,7 +558,8 @@ class GuestPage:
                     return self._json(200, {"joined": me is not None, "host": page.host_name if me else "",
                                             "open": not page.gate.done.is_set(),
                                             "files": len(me.files) if me else 0,
-                                            "sending": bool(me._uploading) if me else False})
+                                            "sending": bool(me._uploading) if me else False,
+                                            "sent_ok": bool(me._sent_ok) if me else False})
                 if not path.startswith("/api/"):
                     return self._json(404, {"error": "見つかりません"})  # favicon.ico などは数えない
                 me = self._guest()
@@ -596,7 +602,7 @@ class GuestPage:
                     code, error = me.page_upload(self, name)
                     return self._json(code, {"error": error} if error else {"ok": True})
                 try:
-                    body = self._read_json()
+                    body = self._read_json(MAX_SEND_JSON if path == "/api/send" else MAX_JSON)
                 except ValueError as exc:
                     return self._json(415, {"error": str(exc)})
                 if path == "/api/send":
@@ -792,7 +798,8 @@ class LocalApp:
         if self.phase == "chat" and self.session is not None:
             peer = {"name": self.peer.name, "ip": self.session.address, "framed": self.session.framed}
         return {"phase": self.phase, "peer": peer, "wait": self.wait_info if self.phase == "waiting" else None,
-                "sending": bool(self.session is not None and self.session._sending)}
+                "sending": bool(self.session is not None and self.session._sending),
+                "sent_ok": bool(self.session is not None and self.session.sent_ok)}
 
     def _remember(self, **values: str) -> None:
         self.state.update(values)
@@ -930,8 +937,14 @@ class LocalApp:
         session = self.session
         if session is None:
             return 409, {"error": "つながっていません"}
-        if not session.handle_input(text):  # /quit
+        result = session.enter(text)
+        if result == chat.Entered.QUIT:
             self._end_chat(publish=True, notice="チャットを抜けました")
+        elif result == chat.Entered.UNSENT:  # 理由の知らせは出してあるので、ページは字を戻すだけにする
+            return 400, {"error": "送れませんでした", "noticed": True}
+        elif result == chat.Entered.LOST:
+            session._end()  # 切れた知らせを出して、つなぐ欄に戻る（受信の側が先に気づいていれば何もしない）
+            return 409, {"error": "接続が切れました", "noticed": True}
         return 200, {"ok": True}
 
     def answer(self, accept: bool) -> Tuple[int, dict]:
@@ -1051,7 +1064,7 @@ class LocalApp:
                     name = (parse_qs(urlsplit(self.path).query).get("name") or [""])[0]
                     return self._json(*app.upload(self, name))
                 try:
-                    body = self._read_json()
+                    body = self._read_json(MAX_SEND_JSON if path == "/api/send" else MAX_JSON)
                 except ValueError as exc:
                     return self._json(415, {"error": str(exc)})
                 if path == "/api/join":

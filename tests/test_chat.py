@@ -185,13 +185,15 @@ class MessageTest(unittest.TestCase):
         with self.assertRaises(chat.ChatError):
             self.a.send("1行目\n2行目")
         with self.assertRaises(chat.ChatError):
-            self.a.send("あ" * (chat.MAX_MESSAGE_LENGTH + 1))
+            self.a.send("あ" * (chat.MAX_SPLIT_LENGTH + 1))
         got: list[str] = []  # 12 KB は socketpair のバッファを超えるので、先に読み手を立てる
-        reader = threading.Thread(target=lambda: got.append(next(self.b.lines())), daemon=True)
+        reader = threading.Thread(target=lambda: got.extend(self.b.lines()), daemon=True)
         reader.start()
-        self.a.send("あ" * chat.MAX_MESSAGE_LENGTH)  # 上限ちょうどは送れる
+        self.a.send("あ" * chat.MAX_MESSAGE_LENGTH)  # 1 件の上限ちょうどは 1 件、超えたら分ける
+        self.a.send("い" * (chat.MAX_MESSAGE_LENGTH + 1))
+        self.a.finish()
         reader.join(3)
-        self.assertEqual(len(got[0]), chat.MAX_MESSAGE_LENGTH)
+        self.assertEqual([len(g) for g in got], [chat.MAX_MESSAGE_LENGTH, chat.MAX_MESSAGE_LENGTH, 1])
 
     def test_receiver_drops_oversized_line(self):
         self.a.sock.sendall(("x" * (chat.MAX_MESSAGE_LENGTH + 10) + "\n").encode())
