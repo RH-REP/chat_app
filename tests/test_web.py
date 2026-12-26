@@ -219,6 +219,20 @@ class LocalChatTest(LocalBase):
         self.assertEqual(got, ["やあ 😀"])
         host.close()
 
+    def test_half_character_from_page_does_not_crash(self):
+        """JSON には、UTF-8 にできない半分だけの字を書ける。「?」にして送り、つながりは残る。"""
+        es = self.events()
+        host = self.join()
+        self.addCleanup(host.close)
+        got: list = []
+        t = collect(host, got)
+        for text in ("a\ud83d", "\ude00b", "/x\ud83d", "\ud83d\ude00"):
+            self.assertEqual(self.post("/api/send", {"text": text})[0], 200)
+        es.wait_for(lambda e: e["type"] == "message" and e["mine"] and e["text"] == "😀")
+        self.post("/api/leave")
+        t.join(3)
+        self.assertEqual(got, ["a?", "?b", "/x?", "😀"])
+
     def test_page_reaches_old_version_peer(self):
         es = self.events()
         old = self.join(legacy)
@@ -539,6 +553,25 @@ class GuestPageTest(unittest.TestCase):
         self.assertEqual(g.post("/api/leave")[0], 200)
         view.wait_for("スマホ が抜けました")
         es.wait_for(lambda e: e["type"] == "end")
+
+    def test_half_character_from_guest_does_not_crash(self):
+        _, page_port, box, _ = start_page_host()
+        g = Guest(page_port)
+        self.assertEqual(g.login("1234", name="b\ud83d")[0], 200)
+        box["thread"].join(3)
+        peer = box["peer"]
+        self.cleanup.append(peer.close)
+        self.assertEqual(peer.name, "b?")
+        got: list = []
+        t = collect(peer, got)
+        es = g.events()
+        self.cleanup.append(es.close)
+        for text in ("a\ud83d", "\ude00b", "\ud83d\ude00"):
+            self.assertEqual(g.post("/api/send", {"text": text})[0], 200)
+        es.wait_for(lambda e: e["type"] == "message" and e["mine"] and e["text"] == "😀")
+        g.post("/api/leave")
+        t.join(3)
+        self.assertEqual(got, ["a?", "?b", "😀"])
 
     def test_silent_page_is_lost_on_host(self):
         _, page_port, box, _ = start_page_host()

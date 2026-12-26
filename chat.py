@@ -1224,6 +1224,7 @@ class ChatSession:
             return Entered.DONE
         if COMMAND_SHAPE.match(text):
             return Entered.DONE if self._command(text) else Entered.UNSENT
+        text = chat_term.join_halves(text)  # 行ごとに読む形では、UTF-8 にできない字が混ざることがある
         if self.framed and len(text.encode("utf-8")) > MAX_MESSAGE_BYTES:
             return Entered.DONE if self._start_send([], long_text=text) else Entered.UNSENT
         try:

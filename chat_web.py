@@ -172,7 +172,8 @@ class _Handler(BaseHTTPRequestHandler):
         data = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
         if not isinstance(data, dict):
             raise ValueError("形が違います")
-        return data
+        # JSON の \ud83d のような書き方で、UTF-8 にできない半分だけの字が来ることがある
+        return {k: chat_term.join_halves(v) if isinstance(v, str) else v for k, v in data.items()}
 
     def _same_origin(self, require: bool) -> bool:
         """Origin が Host と同じか。require なら Origin が無いものも断る。"""

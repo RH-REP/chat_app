@@ -262,6 +262,67 @@ class DecodeKeysTest(unittest.TestCase):
         self.assertEqual(ct.decode_windows_keys("voilà"), [("text", "voilà")])  # à だけなら字
         self.assertEqual(ct.decode_windows_keys("\x1a"), [("ctrl_d", "")])
 
+    def test_windows_halves_become_one_char(self):
+        """msvcrt.getwch は絵文字などを UTF-16 の半分ずつ 2 字で返す。"""
+        self.assertEqual(ct.decode_windows_keys("a\ud83d\ude00b\ud842\udfb7\r"), [("text", "a😀b𠮷"), ("enter", "")])
+        self.assertEqual(ct.decode_windows_keys("\ud83d\ude00\xe0K\x08"),
+                         [("text", "😀"), ("left", ""), ("backspace", "")])
+
+    def test_lone_half_becomes_question_mark(self):
+        for text, want in (("a\ud83d", "a?"), ("\ude00b", "?b"), ("\ude00\ud83d", "??"),
+                           ("\ud83d\ud83d\ude00", "?😀"), ("\udcff", "?"), ("あ😀", "あ😀"), ("", "")):
+            self.assertEqual(ct.join_halves(text), want)
+            ct.join_halves(text).encode("utf-8")
+        self.assertEqual(ct.decode_windows_keys("\ud83d\xe0K"), [("text", "?"), ("left", "")])
+
+
+class FakeMsvcrt:
+    """msvcrt の代わり。batches の 1 つが、1 回の読み取りの間に届いている字。"""
+
+    def __init__(self, *batches: str):
+        self.batches = [list(b) for b in batches]
+
+    def kbhit(self) -> bool:
+        if self.batches and not self.batches[0]:
+            self.batches.pop(0)  # いったん途切れる
+            return False
+        return bool(self.batches)
+
+    def getwch(self) -> str:
+        return self.batches[0].pop(0)
+
+
+class WindowsReadTest(unittest.TestCase):
+    """KeyReader の Windows の読み取りを、偽の msvcrt でどの OS でも確かめる。"""
+
+    def read_all(self, *batches: str) -> list:
+        """読み取りごとのキーの並び。終わりに、何も届かない読み取りが 1 回付く。"""
+        fake, keys, out = FakeMsvcrt(*batches), ct.KeyReader(FakeTTY()), []
+        with mock.patch.dict(sys.modules, {"msvcrt": fake}):
+            while fake.batches:
+                out.append(keys._read_windows(0.05))
+            out.append(keys._read_windows(0))
+        return out
+
+    def test_pair_in_one_read(self):
+        self.assertEqual(self.read_all("a\ud83d\ude00"), [[("text", "a😀")], []])
+
+    def test_pair_split_between_reads(self):
+        self.assertEqual(self.read_all("a\ud83d", "\ude00b"), [[("text", "a")], [("text", "😀b")], []])
+        self.assertEqual(self.read_all("\ud83d", "\ude00"), [[], [("text", "😀")], []])
+
+    def test_pair_split_at_4096(self):
+        got = self.read_all("x" * 4095 + "\ud83d\ude00" + "y")
+        self.assertEqual(got[:2], [[("text", "x" * 4095)], [("text", "😀y")]])
+
+    def test_long_paste_of_emoji(self):
+        got = self.read_all("x" + "\ud83d\ude00" * 5000)
+        self.assertEqual("".join(text for events in got for _, text in events), "x" + "😀" * 5000)
+
+    def test_half_whose_partner_never_comes(self):
+        self.assertEqual(self.read_all("\ud83d", "a\r"), [[], [("text", "?a"), ("enter", "")], []])
+        self.assertEqual(self.read_all("\ud83d", "\ud83d", "\ude00"), [[], [("text", "?")], [("text", "😀")], []])
+
 
 class JoinFormTest(unittest.TestCase):
     def form(self, **kw):

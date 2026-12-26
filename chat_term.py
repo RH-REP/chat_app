@@ -17,6 +17,7 @@ import itertools
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import threading
@@ -63,6 +64,19 @@ def truncate(text: str, width: int) -> str:
 def clean(text: str) -> str:
     """相手から来た字の制御文字を「?」にする（ESC で画面を書き換えられないように）。"""
     return "".join("?" if (ord(c) < 32 or 0x7F <= ord(c) < 0xA0) else c for c in text)
+
+
+_PAIR = re.compile(r"[\ud800-\udbff][\udc00-\udfff]")
+_HALF = re.compile(r"[\ud800-\udfff]")
+
+
+def join_halves(text: str) -> str:
+    """UTF-16 の半分ずつ（サロゲート）に分かれた絵文字などを 1 字に戻す。相手のいない半分は「?」にする。
+
+    半分のままの字は UTF-8 にできず、送るところで UnicodeEncodeError になる。
+    """
+    text = _PAIR.sub(lambda m: m.group().encode("utf-16-le", "surrogatepass").decode("utf-16-le"), text)
+    return _HALF.sub("?", text)
 
 
 def can_draw(stream: object, sample: str = "┌─┐│└┘█░●✕✓◐›") -> bool:
@@ -392,7 +406,11 @@ _WIN_SCAN = {"H": "up", "P": "down", "K": "left", "M": "right", "G": "home", "O"
 
 
 def decode_windows_keys(text: str) -> List[Event]:
-    """msvcrt.getwch で読んだ字の並びをキーにする。矢印などは '\\x00' か '\\xe0' の後に 1 字が続く。"""
+    """msvcrt.getwch で読んだ字の並びをキーにする。矢印などは '\\x00' か '\\xe0' の後に 1 字が続く。
+
+    絵文字などは半分ずつ 2 字で届くので、先に 1 字に戻す。
+    """
+    text = join_halves(text)
     events: List[Event] = []
     start = i = 0
     while i < len(text):
@@ -450,6 +468,7 @@ class KeyReader:
         self.stdin = sys.stdin if stdin is None else stdin
         self._old = None
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._half = ""  # Windows: 絵文字などの前の半分だけが届いたとき、次の読み取りまで持ち越す
 
     def __enter__(self) -> "KeyReader":
         if sys.platform != "win32":
@@ -502,9 +521,12 @@ class KeyReader:
             if time.monotonic() >= end:
                 return []
             time.sleep(0.02)
-        chars = []
+        chars = [self._half] if self._half else []
+        self._half = ""
         while msvcrt.kbhit() and len(chars) < 4096:  # type: ignore[attr-defined]
             chars.append(msvcrt.getwch())  # type: ignore[attr-defined]
+        if chars and "\ud800" <= chars[-1] <= "\udbff":
+            self._half = chars.pop()
         return decode_windows_keys("".join(chars))
 
 

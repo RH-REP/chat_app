@@ -358,6 +358,14 @@ class SendCommandTest(unittest.TestCase):
         self.assertTrue(self.sa.handle_input("/nope"))  # コマンドの形なら、打ち間違いとして知らせる
         self.va.wait_for("知らないコマンドです: /nope")
 
+    def test_half_characters_do_not_crash(self):
+        """UTF-8 にできない半分だけの字は「?」にして送り、2 つそろっていれば 1 字に戻す。"""
+        self.assertTrue(self.sa.handle_input("a\ud83d\ude00b"))
+        self.vb.wait_for("a😀b")
+        self.assertTrue(self.sa.handle_input("c\ud83dd\udcff"))
+        self.vb.wait_for("c?d?")
+        self.va.wait_for("c?d?")  # 自分の画面にも、相手に届いたのと同じ字を出す
+
     def test_send_with_unusable_path_is_refused(self):
         for arg in ("/" + "あ" * 300, "~foo", "~foo こんにちは", "~" + "い" * 300):
             with self.subTest(arg=arg[:20]):
